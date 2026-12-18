@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Motion Blur — буфер скоростей</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#111720;color:#e5edf6;font:15px system-ui,sans-serif}
+main{max-width:1050px;margin:auto;padding:20px}h1{font-size:25px;margin:0 0 5px}p{color:#aab8ca;margin:0 0 16px}
+canvas{width:100%;aspect-ratio:16/9;display:block;background:#18263b;border:1px solid #35465b;border-radius:10px}
+.controls{display:flex;flex-wrap:wrap;align-items:center;gap:12px;margin:15px 0}
+button,select{background:#26364b;color:white;border:1px solid #51637c;border-radius:6px;padding:8px 12px;font:inherit;cursor:pointer}
+label{display:flex;align-items:center;gap:7px}output{min-width:40px;color:#91d9ff}
+#status{font-size:13px;color:#aab8ca}
+</style>
+</head>
+<body>
+<main>
+<h1>Motion Blur</h1>
+<p>Постобработка на основе экранного буфера скоростей</p>
+<canvas id="canvas" width="960" height="540"></canvas>
+<div class="controls">
+<label>Режим <select id="mode">
+<option value="0">Motion Blur</option><option value="1">Без эффекта</option>
+<option value="2">Буфер скоростей</option><option value="3">Сравнение</option>
+</select></label>
+<label>Выдержка <input id="strength" type="range" min="0" max="100" value="60"><output id="value">60 мс</output></label>
+<button id="pause">Пауза</button>
+</div>
+<div id="status">Инициализация WebGL 2...</div>
+</main>
+<script>
+'use strict';
+
+// 1. Получение контекста графического процессора.
+const canvas = document.getElementById('canvas');
+const status = document.getElementById('status');
+const gl = canvas.getContext('webgl2', {antialias:false});
+window.addEventListener('error', event => {
+    status.textContent = 'Ошибка: '+event.message;
+});
+if (!gl) {
+    status.textContent = 'Ошибка: браузер не поддерживает WebGL 2.';
+    throw new Error('WebGL 2 не поддерживается');
+}
+
+// Отключаем дизеринг: в текстуре скоростей важны точные значения каналов.
+gl.disable(gl.DITHER);
+
+// 2. Математика: матрицы хранятся по столбцам, как в GLSL.
+function multiply(a, b) {
+    const result = new Float32Array(16);
+    for (let col = 0; col < 4; col++)
+        for (let row = 0; row < 4; row++)
+            for (let k = 0; k < 4; k++)
+                result[col*4+row] += a[k*4+row] * b[col*4+k];
+    return result;
+}
+function perspective(fov, aspect, near, far) {
+    const f = 1 / Math.tan(fov / 2);
+    return new Float32Array([
+        f/aspect,0,0,0, 0,f,0,0,
+        0,0,(far+near)/(near-far),-1,
+        0,0,2*far*near/(near-far),0
+    ]);
+}
+function normalize(v) {
+    const length = Math.hypot(...v);
+    return v.map(x => x / length);
+}
+function cross(a,b) {
+    return [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+}
+function dot(a,b) {
+    return a.reduce((sum,x,i) => sum + x*b[i], 0);
+}
+function lookAt(eye, target) {
+    // Камера направлена на центр сцены.
+    const z = normalize(eye.map((x,i) => x-target[i]));
+    const x = normalize(cross([0,1,0], z));
+    const y = cross(z, x);
+    return new Float32Array([
+        x[0],y[0],z[0],0, x[1],y[1],z[1],0, x[2],y[2],z[2],0,
+        -dot(x,eye),-dot(y,eye),-dot(z,eye),1
+    ]);
+}
+function model(x,y,z,angle,sx,sy,sz) {
+    // Масштаб, поворот вокруг оси Y и перенос объекта.
+    const c = Math.cos(angle), s = Math.sin(angle);
+    return new Float32Array([
+        c*sx,0,-s*sx,0, 0,sy,0,0, s*sz,0,c*sz,0, x,y,z,1
+    ]);
+}
+
+// 3. Первый проход: рендеринг цвета и экранной скорости каждого фрагмента.
+const sceneVS = `#version 300 es
+layout(location=0) in vec3 position;
+layout(location=1) in vec3 normal;
+uniform mat4 uModel, uCurrentMVP, uPreviousMVP;
+out vec4 currentClip, previousClip;
+out vec3 worldNormal;
+void main(){
+    // Вычисляем положение одной вершины в текущем и прошлом кадрах.
+    currentClip = uCurrentMVP * vec4(position,1.0);
+    previousClip = uPreviousMVP * vec4(position,1.0);
+    gl_Position = currentClip;
+    worldNormal = transpose(inverse(mat3(uModel))) * normal;
+}`;
+const sceneFS = `#version 300 es
+precision highp float;
+in vec4 currentClip, previousClip;
+in vec3 worldNormal;
+uniform vec3 uColor;
+layout(location=0) out vec4 color;
+layout(location=1) out vec4 velocity;
+void main(){
+    // Простое направленное освещение объёмных объектов.
+    float light = 0.35 + 0.65 * max(dot(normalize(worldNormal),
+                                       normalize(vec3(-0.4,1.0,0.6))),0.0);
+    color = vec4(uColor * light,1.0);
+
+    // Деление на w переводит координаты в NDC; множитель 0.5 — в UV.
+    vec2 currentUV = currentClip.xy/currentClip.w * 0.5 + 0.5;
+    vec2 previousUV = previousClip.xy/previousClip.w * 0.5 + 0.5;
+    vec2 v = currentUV - previousUV;
+
+    // RGBA8 не хранит отрицательные числа. Кодируем диапазон [-0.125,0.125].
+    // Нулевая скорость соответствует значению 128 в красном и зелёном каналах.
+    velocity = vec4((clamp(v / 0.125,-1.0,1.0)*127.0+128.0)/255.0,0,1);
+}`;
+
+// 4. Второй проход: полноэкранный треугольник и размытие по вектору скорости.
+const postVS = `#version 300 es
+out vec2 uv;
+void main(){
+    vec2 p = vec2(float((gl_VertexID << 1) & 2),float(gl_VertexID & 2));
+    uv = p;
+    gl_Position = vec4(p*2.0-1.0,0.0,1.0);
+}`;
+const postFS = `#version 300 es
+precision highp float;
+in vec2 uv;
+uniform sampler2D uScene, uVelocity;
+uniform float uExposureFactor;
+uniform int uMode;
+uniform vec2 uResolution;
+out vec4 result;
+vec2 readVelocity(vec2 coord){
+    // Декодируем RGBA8 обратно в смещение по UV.
+    return (texture(uVelocity,coord).rg*255.0-128.0)/127.0*0.125;
+}
+void main(){
+    vec2 velocity = readVelocity(uv);
+    if(uMode == 2){
+        // Серый — покой, красный/зелёный — направление движения по X/Y.
+        result = vec4(clamp(vec2(0.5)+velocity*15.0,0.0,1.0),0.5,1.0);
+        return;
+    }
+    if(uMode == 1 || (uMode == 3 && uv.x < 0.5)){
+        result = texture(uScene,uv);
+        return;
+    }
+    if(uMode == 3 && abs(uv.x-0.5) < 1.0/uResolution.x){
+        result = vec4(1,1,1,1);
+        return;
+    }
+    // Выдержка / время кадра задаёт длину следа независимо от частоты кадров.
+    vec2 offset = velocity*uExposureFactor;
+    // Ограничиваем длину размытия 70 пикселями.
+    float pixels = length(offset*uResolution);
+    if(pixels > 70.0) offset *= 70.0/pixels;
+    if(pixels < 0.5){
+        result = texture(uScene,uv);
+        return;
+    }
+    // Усредняем 17 цветов вдоль направления движения.
+    // Это не обычное круговое размытие: направление различается для каждого пикселя.
+    vec4 sum = vec4(0);
+    for(int i=0;i<17;i++){
+        float t = float(i)/16.0 - 0.5;
+        sum += texture(uScene,clamp(uv + offset*t,vec2(0),vec2(1)));
+    }
+    result = sum/17.0;
+}`;
+
+function compileShader(type, source) {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader,source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader,gl.COMPILE_STATUS))
+        throw new Error(gl.getShaderInfoLog(shader));
+    return shader;
+}
+function createProgram(vs,fs) {
+    const program = gl.createProgram();
+    const vertex = compileShader(gl.VERTEX_SHADER,vs);
+    const fragment = compileShader(gl.FRAGMENT_SHADER,fs);
+    gl.attachShader(program,vertex);
+    gl.attachShader(program,fragment);
+    gl.linkProgram(program);
+    if(!gl.getProgramParameter(program,gl.LINK_STATUS))
+        throw new Error(gl.getProgramInfoLog(program));
+    gl.deleteShader(vertex);
+    gl.deleteShader(fragment);
+    return program;
+}
+const sceneProgram = createProgram(sceneVS,sceneFS);
+const postProgram = createProgram(postVS,postFS);
+function uniforms(program,names) {
+    return Object.fromEntries(names.map(name=>[name,gl.getUniformLocation(program,name)]));
+}
+const sceneU = uniforms(sceneProgram,['uModel','uCurrentMVP','uPreviousMVP','uColor']);
+const postU = uniforms(postProgram,['uScene','uVelocity','uExposureFactor','uMode','uResolution']);
+
+// 5. Создаём куб из 12 треугольников с нормалями граней.
+function createCube() {
+    const faces = [
+        [[1,0,0], [[1,-1,-1],[1,1,-1],[1,1,1],[1,-1,1]]],
+        [[-1,0,0],[[-1,-1,1],[-1,1,1],[-1,1,-1],[-1,-1,-1]]],
+        [[0,1,0], [[-1,1,-1],[-1,1,1],[1,1,1],[1,1,-1]]],
+        [[0,-1,0],[[-1,-1,1],[-1,-1,-1],[1,-1,-1],[1,-1,1]]],
+        [[0,0,1], [[-1,-1,1],[1,-1,1],[1,1,1],[-1,1,1]]],
+        [[0,0,-1],[[1,-1,-1],[-1,-1,-1],[-1,1,-1],[1,1,-1]]]
+    ];
+    const data = [];
+    for(const [normal,points] of faces)
+        for(const i of [0,1,2,0,2,3])
+            data.push(...points[i].map(x=>x*0.5),...normal);
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    const buffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
+    gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(data),gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0,3,gl.FLOAT,false,24,0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1,3,gl.FLOAT,false,24,12);
+    gl.bindVertexArray(null);
+    return vao;
+}
+const cube = createCube();
+const screen = gl.createVertexArray();
+
+// 6. Внеэкранный буфер: текстуры цвета, скорости и буфер глубины.
+function createTexture(filter) {
+    const texture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D,texture);
+    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,canvas.width,canvas.height,
+                  0,gl.RGBA,gl.UNSIGNED_BYTE,null);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,filter);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,filter);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+    return texture;
+}
+function createFramebuffer() {
+    const fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER,fbo);
+    const color = createTexture(gl.LINEAR);
+    const velocity = createTexture(gl.NEAREST);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,color,0);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT1,gl.TEXTURE_2D,velocity,0);
+    const depth = gl.createRenderbuffer();
+    gl.bindRenderbuffer(gl.RENDERBUFFER,depth);
+    gl.renderbufferStorage(gl.RENDERBUFFER,gl.DEPTH_COMPONENT24,canvas.width,canvas.height);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.RENDERBUFFER,depth);
+    // MRT: два результата фрагментного шейдера за один проход.
+    gl.drawBuffers([gl.COLOR_ATTACHMENT0,gl.COLOR_ATTACHMENT1]);
+    if(gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE)
+        throw new Error('Не удалось создать буфер кадра');
+    gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+    return {fbo,color,velocity,depth};
+}
+const targets = createFramebuffer();
+const vp = multiply(perspective(Math.PI/3,canvas.width/canvas.height,0.1,100),
+                    lookAt([7,5.5,11],[0,0.8,0]));
+
+// 7. Сцена: неподвижный пол, разметка и три движущихся куба.
+const objects = [];
+function addObject(color, transform) {
+    objects.push({color,transform,previous:null});
+}
+addObject([0.24,0.33,0.43],()=>model(0,-0.16,0,0,14,0.3,9));
+for(let i=-6;i<=6;i++)
+    addObject([0.35,0.45,0.55],()=>model(i,0.001,0,0,0.025,0.015,8.8));
+for(let i=-4;i<=4;i++)
+    addObject([0.35,0.45,0.55],()=>model(0,0.002,i,0,13.8,0.015,0.025));
+addObject([0.95,0.44,0.12],t=>model(4.5*Math.sin(t*2.8),0.75,1.5,t*3,1.5,1.5,1.5));
+addObject([0.15,0.72,1.0],t=>model(3.9*Math.sin(t*2.2+1.5),0.85,-1.4,-t*3,1.7,1.7,1.7));
+addObject([0.65,0.35,0.95],t=>model(0.5,0.9+0.65*Math.sin(t*3),-3,t*2,1.3,1.3,1.3));
+addObject([0.4,0.85,0.57],()=>model(-4.7,0.7,-2.8,0,1.4,1.4,1.4));
+
+function renderScene(time) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER,targets.fbo);
+    gl.viewport(0,0,canvas.width,canvas.height);
+    gl.clearBufferfv(gl.COLOR,0,[0.055,0.075,0.12,1]);
+    gl.clearBufferfv(gl.COLOR,1,[128/255,128/255,0,1]);
+    gl.clearBufferfv(gl.DEPTH,0,[1]);
+    gl.enable(gl.DEPTH_TEST);
+    gl.useProgram(sceneProgram);
+    gl.bindVertexArray(cube);
+    for(const object of objects){
+        const m = object.transform(time);
+        const current = multiply(vp,m);
+        const previous = object.previous || current;
+        gl.uniformMatrix4fv(sceneU.uModel,false,m);
+        gl.uniformMatrix4fv(sceneU.uCurrentMVP,false,current);
+        gl.uniformMatrix4fv(sceneU.uPreviousMVP,false,previous);
+        gl.uniform3fv(sceneU.uColor,object.color);
+        gl.drawArrays(gl.TRIANGLES,0,36);
+        // Сохраняем положение для следующего кадра, а не для текущего.
+        object.previous = current;
+    }
+}
+function renderPost(dt,mode,exposure) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+    gl.viewport(0,0,canvas.width,canvas.height);
+    gl.disable(gl.DEPTH_TEST);
+    gl.useProgram(postProgram);
+    gl.bindVertexArray(screen);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D,targets.color);
+    gl.uniform1i(postU.uScene,0);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D,targets.velocity);
+    gl.uniform1i(postU.uVelocity,1);
+    gl.uniform1f(postU.uExposureFactor,exposure/Math.max(dt,0.001));
+    gl.uniform1i(postU.uMode,mode);
+    gl.uniform2f(postU.uResolution,canvas.width,canvas.height);
+    gl.drawArrays(gl.TRIANGLES,0,3);
+}
+
+// 8. Управление и игровой цикл.
+const mode = document.getElementById('mode');
+const strength = document.getElementById('strength');
+const pause = document.getElementById('pause');
+let paused = false, time = 0, last = null, fps = 0;
+strength.oninput = () => document.getElementById('value').textContent = strength.value+' мс';
+pause.onclick = () => {
+    paused = !paused;
+    pause.textContent = paused?'Продолжить':'Пауза';
+};
+function frame(now) {
+    // Ограничиваем большой шаг при возвращении на неактивную вкладку.
+    const realDt = last===null?1/60:Math.max((now-last)/1000,0.001);
+    const dt = Math.min(realDt,0.05);
+    last = now;
+    if(!paused) time += dt;
+    renderScene(time);
+    renderPost(dt,Number(mode.value),Number(strength.value)/1000);
+    fps = fps*0.9+0.1/realDt;
+    status.textContent = 'WebGL 2 · 960 × 540 · '+Math.round(fps)+' FPS'+
+                         (paused?' · Пауза':'')+' · 17 выборок';
+    requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
